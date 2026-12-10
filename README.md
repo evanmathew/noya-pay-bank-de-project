@@ -16,7 +16,7 @@ From messy bank files to trusted, dashboard-ready analytics. A PySpark and Delta
 1. [The scenario](#the-scenario)
 2. [What this project demonstrates](#what-this-project-demonstrates)
 3. [Architecture](#architecture)
-4. [Repository structure](#repository-structure)
+4. [Repository structure](#repository-structure) · [Run one batch in Microsoft Fabric](#run-one-batch-in-microsoft-fabric)
 5. [Data sources](#data-sources)
 6. [Layer by layer](#layer-by-layer)
 7. [Data quality and validation](#data-quality-and-validation)
@@ -92,24 +92,14 @@ flowchart LR
 
 ```
 .
-├── notebooks/
-|   ├── Functions/
-│   |   ├── NB_FUNCTIONS.ipynb                      # shared helper functions
-|   ├── Raw/
-│   |    ├── NB_RAW_TO_BRONZE.ipynb                  # raw ingestion + metadata + quarantine
-|   ├── Bronze/
-│   |    ├── NB_BRONZE_CUSTOMERS.ipynb
-│   |    ├── NB_BRONZE_ACCOUNTS.ipynb
-│   |    ├── NB_BRONZE_TRANSACTIONS.ipynb
-│   |    ├── NB_BRONZE_MERCHANTS.ipynb
-│   |    ├── NB_BRONZE_FX_RATES.ipynb
-|   ├── Validate/
-│   |    ├── NB_Validation_DQ_Quarantine.ipynb       # DQ rules + routing to silver / quarantine
-|   ├── Silver/
-│   |    ├── NB_SILVER_TRANSACTION_BUSINESS_RULE.ipynb  # FX, balances, fraud and AML
-│   |    └── NB_REQUESTED_ANALYTICS.ipynb            # gold tables per business request
-├── data/
-├── docs/                                       # carousel, screenshots
+├── functions/  # Shared notebook helpers
+├── raw/        # Raw ingestion, metadata, and quarantine
+├── bronze/     # Source-specific cleaning notebooks
+├── validate/   # Data quality checks and routing
+├── silver/     # Transaction business rules and gold analytics
+├── data/       # Input archive
+├── docs/       # Architecture and portfolio images
+├── quarantine/ # Example rejected outputs
 └── README.md
 ```
 
@@ -123,13 +113,31 @@ Files/
 │   ├── merchants.json
 │   ├── fx_rates.csv
 │   ├── mcc_codes.csv
-│   └── Transactions/transaction_*.json/
+│   └── Transactions/transactions_*.json
 └── quarantine/        # corrupt rows, schema drift and DQ rejections
 ```
 
 Lakehouse schemas: `bronze`, `validate`, `silver`, `gold`, `etl_audit_log`, `dq_monitoring`.
 
 <br>
+
+## Run one batch in Microsoft Fabric
+
+1. Create a Fabric Lakehouse. Import the notebooks from [functions](functions), [raw](raw), [bronze](bronze), [validate](validate), and [silver](silver). Attach the Lakehouse and verify that `%run NB_FUNCTIONS` resolves.
+2. Extract [data/data.zip](data/data.zip). Upload the reference files to `Files/raw/` and the transaction JSON files to `Files/raw/Transactions/`. The notebook expects the uppercase folder name in OneLake.
+3. In [NB_RAW_TO_BRONZE](raw/NB_RAW_TO_BRONZE.ipynb), point the raw path to your Lakehouse. Set `BATCH_ID` and `TRANSACTION_SOURCE_FILE` (for example, `transactions_2025H1.json`). Pass the same batch ID to downstream notebooks that accept it and check the `AS_OF` processing dates.
+4. Run the raw notebook, the five bronze notebooks, and `NB_Validation_DQ_Quarantine`. Then run `NB_SILVER_TRANSACTION_BUSINESS_RULE` and `NB_REQUESTED_ANALYTICS`. This manual path works independently of the Fabric pipeline and file event trigger.
+
+Check `etl_audit_log.etl_audit_logs` for ingestion counts, `dq_monitoring.dq_monitoring_table` for rule failures, and `Files/quarantine/` for rejected records. Verify that `gold.gold_fact_transaction` is populated and check for duplicate IDs in a Fabric Spark SQL cell.
+
+```sql
+SELECT txn_id, COUNT(*) AS row_count
+FROM gold.gold_fact_transaction
+GROUP BY txn_id
+HAVING COUNT(*) > 1;
+```
+
+Use a fresh Lakehouse for a clean baseline. Replaying the same input file may append duplicate Bronze rows. See [Known issues and roadmap](#known-issues-and-roadmap) for the signed-credit issue before using running-balance outputs.
 
 ## Data sources
 
@@ -255,7 +263,7 @@ Risk score is the sum of the weights. Band: **HIGH** at 50 or more, **MEDIUM** a
 **Fact table:** `gold_fact_transaction` (one row per transaction) with `txn_id`, `account_id`, `customer_id`, `txn_ts`, `txn_date_ist`, `txn_type`, `channel`, `status`, `currency`, `amount`, `amount_inr`, `amount_usd`, `signed_amount_inr`, `category`, `merchant_name`, `merchant_location_city`, `is_international`, `risk_score`, `risk_band`.
 
 <!-- TODO: confirm the dimension table names and join keys, then update this line. -->
-**Dimensions:** customers (`silver.silver_customers`), accounts (`silver.silver_accounts`), merchants (`silver.silver_merchants`), and a date dimension keyed on `txn_date_ist`.
+**Dimensions:** customers (`silver.silver_customers`), accounts (`silver.silver_accounts`), merchants (`silver.silver_merchants`), as well as the fact table’s `txn_date_ist` field for date-based reporting.
 
 **Other gold tables**
 
@@ -272,7 +280,7 @@ Risk score is the sum of the weights. Band: **HIGH** at 50 or more, **MEDIUM** a
 | `gold_top_5_merchants_of_city` | Top 5 merchants by spend in each city |
 | `gold_channel_category_spending_summary` | Spend in crore by channel and category with subtotals |
 
-All gold writes use Delta `MERGE` on a natural key, so reruns update rather than duplicate.
+Gold writes use Delta `MERGE` with business keys. See [Known issues and roadmap](#known-issues-and-roadmap) for replay limitations, including nullable subtotal keys and stale ranked rows.
 
 <br>
 
